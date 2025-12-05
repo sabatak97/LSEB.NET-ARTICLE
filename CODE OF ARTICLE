@@ -1,0 +1,118 @@
+import tensorflow as tf
+from tensorflow.keras import layers, models
+from tensorflow.keras.applications import MobileNetV3Small
+
+
+class ECABlock(layers.Layer):
+    """Efficient Channel Attention Block"""
+    def __init__(self, kernel_size=3, **kwargs):
+        super(ECABlock, self).__init__(**kwargs)
+        self.kernel_size = kernel_size
+        
+    def build(self, input_shape):
+        self.conv = layers.Conv1D(
+            1, 
+            kernel_size=self.kernel_size, 
+            padding='same', 
+            use_bias=False
+        )
+        super(ECABlock, self).build(input_shape)
+    
+    def call(self, inputs):
+        # Global average pooling
+        gap = tf.reduce_mean(inputs, axis=[1, 2], keepdims=True)
+        # Squeeze spatial dimensions
+        gap = tf.squeeze(gap, axis=[1, 2])
+        # Expand dims for 1D convolution
+        gap = tf.expand_dims(gap, axis=1)
+        # Apply 1D convolution
+        attention = self.conv(gap)
+        attention = tf.nn.sigmoid(attention)
+        # Remove extra dimension
+        attention = tf.squeeze(attention, axis=1)
+        # Reshape for broadcasting
+        attention = tf.reshape(attention, [-1, 1, 1, tf.shape(inputs)[-1]])
+        # Apply attention
+        return inputs * attention
+
+
+def h_swish(x):
+    """Hard Swish activation function"""
+    return x * tf.nn.relu6(x + 3) / 6
+
+
+def build_model(input_shape, C, p=0.2):
+    """
+    Build and optimize the lightweight burn-classification model
+    
+    Args:
+        input_shape: Shape of input images (height, width, channels)
+        C: Number of output classes
+        p: Dropout probability
+    
+    Returns:
+        Compiled Keras model
+    """
+    # Stage 1: Input and Preprocessing
+    inputs = layers.Input(shape=input_shape)
+    X_norm = (inputs / 127.5) - 1.0
+    
+    # Stage 2: Load pretrained backbone (MobileNetV3-Small)
+    backbone = MobileNetV3Small(
+        input_shape=input_shape,
+        include_top=False,
+        weights='imagenet'
+    )
+    
+    # Extract features from backbone
+    features = backbone(X_norm, training=False)
+    
+    # Stage 3 & 4: Apply ECA-Net attention (replacing SE modules)
+    # Note: In practice, you would need to modify the backbone architecture
+    # to replace SE modules. Here we apply ECA on top of features.
+    features = ECABlock(kernel_size=3)(features)
+    
+    # Stage 5: Global Average Pooling
+    pooled = layers.GlobalAveragePooling2D()(features)
+    
+    # Stage 6: Classification head with first dropout
+    x = layers.Dropout(p)(pooled)
+    x = layers.Dense(1280, use_bias=False)(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation(h_swish)(x)
+    
+    # Stage 7: Output layer with second dropout
+    x = layers.Dropout(p / 2)(x)
+    logits = layers.Dense(C)(x)
+    outputs = layers.Softmax()(logits)
+    
+    # Create model
+    model = models.Model(inputs=inputs, outputs=outputs)
+    
+    return model
+
+
+# Example usage:
+if __name__ == "__main__":
+    # Parameters
+    input_shape = (224, 224, 3)  # Standard image size
+    num_classes = 4  # Example: 4 burn severity classes
+    dropout_prob = 0.2
+    
+    # Build model
+    model = build_model(input_shape, num_classes, dropout_prob)
+    
+    # Display model summary
+    model.summary()
+    
+    # Compile model (example)
+    model.compile(
+        optimizer='adam',
+        loss='categorical_crossentropy',
+        metrics=['accuracy']
+    )
+    
+    print(f"\nModel created successfully!")
+    print(f"Input shape: {input_shape}")
+    print(f"Number of classes: {num_classes}")
+    print(f"Dropout probability: {dropout_prob}")
